@@ -323,4 +323,4 @@ here, expect that test to have an opinion.
 
 ## Also
 
-Check out [notez](https://github.com/Gaurgle/notez-cli), a local-first CLI note-taking tool with interactive todos and project-scoped notes.
+Check out [notez](https://github.com/Gaurgle/notez), a local-first note-taking tool (CLI/TUI plus a desktop app) with interactive todos and project-scoped notes.
