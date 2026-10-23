@@ -28,6 +28,16 @@ run_git() {
                 git --no-optional-locks -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 "$@"
 }
 
+# Test hook for fleetz's print parity harness (report::parity): a recorded
+# GraphQL payload and login stand in for GitHub, so a fixture runs offline.
+# Unset, both call gh exactly as before.
+gh_graphql() {
+        if [ -n "${REPOZ_GRAPHQL_FIXTURE:-}" ]; then cat "$REPOZ_GRAPHQL_FIXTURE"; else gh api graphql "$@"; fi
+}
+gh_login() {
+        if [ -n "${REPOZ_GH_LOGIN:-}" ]; then printf '%s\n' "$REPOZ_GH_LOGIN"; else gh api user --jq .login; fi
+}
+
 # Abbreviate $HOME to ~ for display, leaving anything outside it alone.
 #
 # The obvious "~${p#$HOME}" is wrong for paths that are not under $HOME: the
@@ -788,7 +798,7 @@ if [ -n "$TARGET_REPO" ]; then
                 t_owner="${tr_spec%%/*}"
                 t_name="${tr_spec##*/}"
         else
-                t_owner=$(gh api user --jq .login 2>/dev/null)
+                t_owner=$(gh_login 2>/dev/null)
                 [ -z "$t_owner" ] && t_owner="?"
                 t_name="$tr_spec"
         fi
@@ -847,7 +857,7 @@ fi
 #   2. viewer.organizations[].repositories - every repo in every org you belong to
 # (2) is required because repos created directly in an org, which you reach only via your
 # org-owner/admin role, do NOT surface under viewer.repositories affiliations.
-raw_json=$(gh api graphql -f query="
+raw_json=$(gh_graphql -f query="
   { viewer {
     repositories(first: ${REPO_LIMIT}, orderBy: {field: PUSHED_AT, direction: DESC},
       affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
