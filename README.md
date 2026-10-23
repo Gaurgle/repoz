@@ -219,6 +219,16 @@ summary.
 Stashes count as forgotten work: a repo with stashed changes shows `1⚑`
 (mauve) even when otherwise clean, and the summary totals them.
 
+A clone whose `git fetch` failed (no network, a deleted remote, a refused
+key) says so in red, e.g. `fetch failed, 2↓`, and is never shown as synced:
+its counts are as of its last successful fetch. The summary counts them as
+`N fetch failed`. A fetch that stops making progress for about 30 seconds is
+given up on rather than left to hang the run.
+
+Linked worktrees are listed like any other checkout when they have local
+changes. A worktree row counts only its own branch and leaves stashes, which
+belong to the main clone, to the main clone's row.
+
 The output width adapts to your terminal size.
 
 ---
