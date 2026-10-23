@@ -15,10 +15,17 @@ CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/repoz/config"
 # prompt would hang the whole run), never takes optional locks (polling many
 # repos must not fight editors or GUI clients for index.lock), and fails
 # fast on unreachable SSH hosts instead of waiting on TCP timeouts.
+#
+# A connect timeout only covers the handshake. A transfer that goes quiet
+# afterwards (a dropped VPN, a server that stops sending) used to hold its
+# whole fetch batch forever. Both transports now give up after ~30s with no
+# progress: ssh through its keepalives, https through curl's low-speed limit.
+# An inactivity limit, not a wall clock, as in fleetz (git.rs
+# FETCH_STALL_LIMIT): a large fetch that is still moving is never cut.
 run_git() {
         GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true \
-                GIT_SSH_COMMAND='ssh -oBatchMode=yes -oConnectTimeout=5' \
-                git --no-optional-locks "$@"
+                GIT_SSH_COMMAND='ssh -oBatchMode=yes -oConnectTimeout=5 -oServerAliveInterval=10 -oServerAliveCountMax=3' \
+                git --no-optional-locks -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 "$@"
 }
 
 # Abbreviate $HOME to ~ for display, leaving anything outside it alone.
@@ -233,7 +240,8 @@ Status symbols (each keeps its own color, the same one the summary uses):
   2PR open pull requests (with -p)       mauve
 States that are not counts stay words: synced, not cloned, and the
 in-progress operations (merging, rebasing, cherry-picking, reverting,
-bisecting) which turn the whole row red.
+bisecting) which turn the whole row red. "fetch failed" (red) means the
+counts after it are as of the clone's last successful fetch.
 
 Time slots: Work (09-18), Evening (18-00). Default mode shows activity
 since the previous slot boundary, so you see what changed while away.
@@ -430,7 +438,10 @@ W=$((DIV_W - 4))
 # Emit the colored glyph for a repo (org / private / public), or nothing when
 # glyphs are off or the repo has no GitHub metadata (e.g. local-only repos).
 get_repo_glyph() {
-        $SHOW_GLYPHS || return
+        # return 0, not a bare return: that hands back the status of the
+        # failed test, and -d and target mode run under set -e, so
+        # --no-glyphs ended them at their first row.
+        $SHOW_GLYPHS || return 0
         [ -z "$meta_lookup" ] && return
         local line
         line=$(printf '%s\n' "$meta_lookup" | awk -F'\t' -v n="$1" '$1 == n { print; exit }')
@@ -535,6 +546,7 @@ colorize_status() {
                 *"$SYM_STASH") c="$MAUVE" ;;
                 *PR) c="$MAUVE" ;;
                 *!) c="$YELLOW" ;;
+                fetch | failed*) c="$RED" ;;
                 *) c="$fallback" ;;
                 esac
                 [ -n "$out" ] && out="${out} "
@@ -598,9 +610,15 @@ release_status() {
 # dependency and build trees entirely (the old -not -path filters still
 # traversed them). Tradeoff: a repo literally named e.g. "build" or
 # "target" under HOME is skipped; acceptable for the speed win.
+#
+# A .git *file* (a gitdir pointer) marks a linked worktree, which is a real
+# working tree with changes of its own; matching only .git directories left a
+# dirty worktree out of every listing. fleetz lists them too
+# (discovery::scan_recursive).
 scan_home_git_dirs() {
         find "$HOME" -maxdepth 4 \( "${PRUNE_EXPR[@]}" \) -prune -o \
-                -type d -name .git -print 2>/dev/null
+                -name .git \( -type d -o -type f \) -prune -print 2>/dev/null |
+                outermost_repos
 }
 
 # The same pruning for the configured scan dirs. It used to apply only to the
@@ -611,7 +629,92 @@ scan_dirs_git_dirs() {
         # fall back to walking the cwd, which is not a root we were asked for.
         [ ${#SCAN_DIRS[@]} -gt 0 ] || return 0
         find "${SCAN_DIRS[@]}" -maxdepth 4 \( "${PRUNE_EXPR[@]}" \) -prune -o \
-                -type d -name .git -print 2>/dev/null | sort -u
+                -name .git \( -type d -o -type f \) -prune -print 2>/dev/null |
+                outermost_repos
+}
+
+# Sort .git paths and keep only the outermost repo on each path. A .git file
+# inside another working tree is a submodule or a worktree parked inside its
+# main clone, not a repo of its own; fleetz stops at the first working tree it
+# meets for the same reason. Sorting under C collation puts a parent before
+# everything beneath it, and also makes "first match wins" independent of
+# directory order on disk.
+outermost_repos() {
+        LC_ALL=C sort -u | awk '{
+                dir = $0; sub(/\/\.git$/, "", dir)
+                n = split(dir, seg, "/"); p = ""; nested = 0
+                for (i = 2; i < n; i++) {
+                        p = p "/" seg[i]
+                        if (p in seen) { nested = 1; break }
+                }
+                if (!nested) { seen[dir] = 1; print }
+        }'
+}
+
+# A linked worktree's .git is a file. It shares branches and stashes with its
+# main clone, so a row for it counts only what is its own: the checked-out
+# branch, and no stashes. Counting the shared ones repeated the main clone's
+# numbers on every worktree row and in the summary.
+is_linked_worktree() {
+        [ -f "$1/.git" ]
+}
+own_branches() {
+        if is_linked_worktree "$1"; then
+                run_git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null
+        else
+                run_git -C "$1" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null
+        fi
+}
+own_stash_count() {
+        if is_linked_worktree "$1"; then echo 0; else stash_count "$1"; fi
+}
+
+# Find a clone of NAME among .git paths on stdin, by folder name
+# (case-insensitive, dotted variant too). A clone's own .git directory beats
+# a linked worktree, which is only taken when there is nothing else, as in
+# fleetz's CheckoutRank.
+match_by_name() {
+        local lc gitdir dir b worktree=""
+        lc=$(echo "$1" | tr '[:upper:]' '[:lower:]')
+        while IFS= read -r gitdir; do
+                [ -z "$gitdir" ] && continue
+                dir="${gitdir%/.git}"
+                b=$(basename "$dir" | tr '[:upper:]' '[:lower:]')
+                [ "$b" = "$lc" ] || [ "$b" = ".$lc" ] || continue
+                if [ -d "$gitdir" ]; then
+                        printf '%s\n' "$dir"
+                        return
+                fi
+                [ -z "$worktree" ] && worktree="$dir"
+        done
+        # An if, not &&: no match must still return 0, since target mode
+        # calls this under set -e and pipefail.
+        if [ -n "$worktree" ]; then printf '%s\n' "$worktree"; fi
+}
+
+# Clones whose fetch failed this run, fenced by "|" like checked_paths. Their
+# counts were computed against remote refs that could not be refreshed, so the
+# row says so instead of passing stale numbers, or a stale "synced", off as
+# current.
+fetch_failed_paths="|"
+fetch_failures=0
+note_fetch_failed() {
+        fetch_failed_paths="${fetch_failed_paths}${1}|"
+}
+fetch_failed() {
+        case "$fetch_failed_paths" in *"|${1}|"*) return 0 ;; esac
+        return 1
+}
+
+# Put "fetch failed" in front of a symbol group when the clone's fetch failed,
+# the way an operation word goes in front: "fetch failed, 2↓". Called in a
+# command substitution, so the caller counts failures for the summary.
+with_fetch_note() {
+        if fetch_failed "$1"; then
+                status_with_op "fetch failed" "$2"
+        else
+                printf '%s' "$2"
+        fi
 }
 
 # --- Dirty mode: local only, no GitHub ---
@@ -635,8 +738,7 @@ if [ "$MODE" = "dirty" ]; then
                         a=$(run_git -C "$repo_path" rev-list --count \
                                 "$branch" --not --remotes 2>/dev/null || echo 0)
                         total=$((total + a))
-                done < <(run_git -C "$repo_path" for-each-ref \
-                        --format='%(refname:short)' refs/heads/ 2>/dev/null)
+                done < <(own_branches "$repo_path")
                 echo "$total"
         }
 
@@ -650,7 +752,7 @@ if [ "$MODE" = "dirty" ]; then
                         wc -l | tr -d ' ')
                 local_ahead=$(count_unpushed "$repo_path")
                 op=$(repo_operation "$repo_path")
-                stashes=$(stash_count "$repo_path")
+                stashes=$(own_stash_count "$repo_path")
 
                 [ "$changed" -eq 0 ] && [ "$local_ahead" -eq 0 ] && [ -z "$op" ] && [ "$stashes" -eq 0 ] && continue
 
@@ -698,20 +800,10 @@ if [ -n "$TARGET_REPO" ]; then
         echo ""
 
         # Locate a local clone by directory name (case-insensitive, dotted variant too)
-        t_local=""
-        t_lc=$(echo "$t_name" | tr '[:upper:]' '[:lower:]')
-        while IFS= read -r gitdir; do
-                [ -z "$gitdir" ] && continue
-                d="${gitdir%/.git}"
-                b=$(basename "$d" | tr '[:upper:]' '[:lower:]')
-                if [ "$b" = "$t_lc" ] || [ "$b" = ".$t_lc" ]; then
-                        t_local="$d"
-                        break
-                fi
-        done < <(scan_home_git_dirs)
+        t_local=$(scan_home_git_dirs | match_by_name "$t_name")
 
         if [ -n "$t_local" ]; then
-                run_git -C "$t_local" fetch --quiet --prune 2>/dev/null || true
+                run_git -C "$t_local" fetch --quiet --prune 2>/dev/null || note_fetch_failed "$t_local"
                 t_display=$(tilde_path "$t_local")
                 t_changed=$(run_git -C "$t_local" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
                 t_op=$(repo_operation "$t_local")
@@ -728,8 +820,8 @@ if [ -n "$TARGET_REPO" ]; then
 
                 t_color="$GREEN"
                 t_stashes=$(stash_count "$t_local")
-                t_status=$(status_with_op "$t_op" \
-                        "$(status_symbols "$t_behind" "$t_ahead" "$t_changed" "$t_stashes")")
+                t_status=$(status_with_op "$t_op" "$(with_fetch_note "$t_local" \
+                        "$(status_symbols "$t_behind" "$t_ahead" "$t_changed" "$t_stashes")")")
                 if [ -z "$t_status" ]; then t_status="synced"; else
                         t_color="$PEACH"
                         ((t_changed > 0)) && t_color="$YELLOW"
@@ -1011,7 +1103,7 @@ check_repo() {
         local display; display=$(tilde_path "$local_path")
 
         if ! $skip_fetch; then
-                run_git -C "$local_path" fetch --quiet --prune 2>/dev/null || true
+                run_git -C "$local_path" fetch --quiet --prune 2>/dev/null || note_fetch_failed "$local_path"
         fi
 
         local behind=0 ahead=0
@@ -1045,11 +1137,12 @@ check_repo() {
         stashes=$(stash_count "$local_path")
 
         local status_parts
-        status_parts=$(status_with_op "$op" \
-                "$(status_symbols "$behind" "$ahead" "$dirty" "$stashes")")
+        status_parts=$(status_with_op "$op" "$(with_fetch_note "$local_path" \
+                "$(status_symbols "$behind" "$ahead" "$dirty" "$stashes")")")
 
         # Counters feed the summary footer, which still uses words.
         [ -n "$op" ] && op_count=$((op_count + 1))
+        fetch_failed "$local_path" && fetch_failures=$((fetch_failures + 1))
         ((behind > 0)) && needs_pull=$((needs_pull + 1))
         ((ahead > 0)) && has_unpushed=$((has_unpushed + 1))
         ((dirty > 0)) && dirty_count=$((dirty_count + 1))
@@ -1111,17 +1204,36 @@ check_repo() {
         fi
 }
 
-# Track which repo paths have been shown
-checked_paths=""
+# Track which repo paths have been shown. Each path is fenced by "|" on both
+# sides: with only a leading fence, ~/repos/foo matched inside
+# ~/repos/foo-bar, and a dirty foo vanished from "local changes" whenever
+# foo-bar had been shown above it.
+checked_paths="|"
 
 # Disable set -e for repo processing (git commands may fail on edge-case repos)
 set +e
+
+# Parallel fetches, as "pid|path" so a failure can be pinned on its clone.
+# Cap concurrency: when the batch is full, drain it before launching more
+# (bash 3.2 has no wait -n, so batches of FETCH_CAP).
+fetch_jobs=()
+start_fetch() {
+        run_git -C "$1" fetch --quiet --prune 2>/dev/null &
+        fetch_jobs+=("$!|$1")
+        [ "${#fetch_jobs[@]}" -ge "$FETCH_CAP" ] && drain_fetches
+}
+drain_fetches() {
+        local job
+        for job in "${fetch_jobs[@]}"; do
+                wait "${job%%|*}" 2>/dev/null || note_fetch_failed "${job#*|}"
+        done
+        fetch_jobs=()
+}
 
 # --- Pass 1: repos under REPO_DIR (with parallel fetch) ---
 elsewhere_repos=()
 pass1_names=()
 pass1_paths=()
-fetch_pids=()
 
 for name in "${active_repos[@]}"; do
         local_path=$(find "$REPO_DIR" -maxdepth 3 -type d \( -iname "$name" -o -iname ".$name" \) \
@@ -1143,27 +1255,16 @@ for name in "${active_repos[@]}"; do
 
         pass1_names+=("$name")
         pass1_paths+=("$local_path")
-        run_git -C "$local_path" fetch --quiet --prune 2>/dev/null &
-        fetch_pids+=($!)
-        # Cap concurrency: when the batch is full, drain it before launching
-        # more (bash 3.2 has no wait -n, so batches of FETCH_CAP).
-        if [ "${#fetch_pids[@]}" -ge "$FETCH_CAP" ]; then
-                for pid in "${fetch_pids[@]}"; do
-                        wait "$pid" 2>/dev/null
-                done
-                fetch_pids=()
-        fi
+        start_fetch "$local_path"
 done
 
 # Wait for all pass 1 fetches
-for pid in "${fetch_pids[@]}"; do
-        wait "$pid" 2>/dev/null
-done
+drain_fetches
 
 # Display pass 1 repos (fetch already done)
 for i in "${!pass1_names[@]}"; do
         check_repo "${pass1_names[$i]}" "${pass1_paths[$i]}" true
-        checked_paths="${checked_paths}|${pass1_paths[$i]}"
+        checked_paths="${checked_paths}${pass1_paths[$i]}|"
 done
 
 # --- Pass 2: repos found elsewhere on the machine ---
@@ -1174,51 +1275,25 @@ if [ ${#elsewhere_repos[@]} -gt 0 ]; then
         # Start parallel fetches for found elsewhere repos
         elsewhere_found_names=()
         elsewhere_found_paths=()
-        elsewhere_fetch_pids=()
 
         for name in "${elsewhere_repos[@]}"; do
-                local_path=""
-                lc_name=$(echo "$name" | tr '[:upper:]' '[:lower:]')
-                while IFS= read -r gitdir; do
-                        [ -z "$gitdir" ] && continue
-                        dir="${gitdir%/.git}"
-                        bname=$(basename "$dir")
-                        lc_bname=$(echo "$bname" | tr '[:upper:]' '[:lower:]')
-                        if [ "$lc_bname" = "$lc_name" ] || [ "$lc_bname" = ".$lc_name" ]; then
-                                local_path="$dir"
-                                break
-                        fi
-                done <<<"$home_git_dirs"
+                local_path=$(match_by_name "$name" <<<"$home_git_dirs")
 
                 # Skip if already shown in pass 1. Guard on a non-empty path: when a repo
-                # isn't cloned, local_path is "" and the pattern would collapse to *"|"*,
-                # which matches any populated checked_paths and would wrongly drop every
-                # not-cloned repo.
+                # isn't cloned, local_path is "" and the pattern would collapse to *"||"*,
+                # which no fenced list contains, but the guard says what is meant.
                 if [ -n "$local_path" ]; then
-                        case "$checked_paths" in *"|${local_path}"*) continue ;; esac
+                        case "$checked_paths" in *"|${local_path}|"*) continue ;; esac
                 fi
 
                 elsewhere_found_names+=("$name")
                 elsewhere_found_paths+=("${local_path:-}")
 
-                if [ -n "$local_path" ]; then
-                        run_git -C "$local_path" fetch --quiet --prune 2>/dev/null &
-                        elsewhere_fetch_pids+=($!)
-                        # Cap concurrency: when the batch is full, drain it before
-                        # launching more (bash 3.2 has no wait -n).
-                        if [ "${#elsewhere_fetch_pids[@]}" -ge "$FETCH_CAP" ]; then
-                                for pid in "${elsewhere_fetch_pids[@]}"; do
-                                        wait "$pid" 2>/dev/null
-                                done
-                                elsewhere_fetch_pids=()
-                        fi
-                fi
+                [ -n "$local_path" ] && start_fetch "$local_path"
         done
 
         # Wait for all elsewhere fetches
-        for pid in "${elsewhere_fetch_pids[@]}"; do
-                wait "$pid" 2>/dev/null
-        done
+        drain_fetches
 
         # Display elsewhere repos
         found_elsewhere=false
@@ -1235,7 +1310,7 @@ if [ ${#elsewhere_repos[@]} -gt 0 ]; then
 
                 if [ -n "$local_path" ]; then
                         check_repo "$name" "$local_path" true
-                        checked_paths="${checked_paths}|${local_path}"
+                        checked_paths="${checked_paths}${local_path}|"
                 else
                         nc_status="not cloned"
                         if $SHOW_PRS; then
@@ -1265,8 +1340,7 @@ count_unpushed() {
                 a=$(run_git -C "$repo_path" rev-list --count \
                         "$branch" --not --remotes 2>/dev/null || echo 0)
                 total=$((total + a))
-        done < <(run_git -C "$repo_path" for-each-ref \
-                --format='%(refname:short)' refs/heads/ 2>/dev/null)
+        done < <(own_branches "$repo_path")
         echo "$total"
 }
 
@@ -1274,7 +1348,7 @@ while IFS= read -r gitdir; do
         repo_path="${gitdir%/.git}"
 
         # Skip repos already shown
-        case "$checked_paths" in *"|${repo_path}"*) continue ;; esac
+        case "$checked_paths" in *"|${repo_path}|"*) continue ;; esac
 
         name=$(basename "$repo_path")
         display=$(tilde_path "$repo_path")
@@ -1283,7 +1357,7 @@ while IFS= read -r gitdir; do
                 wc -l | tr -d ' ')
         local_ahead=$(count_unpushed "$repo_path")
         op=$(repo_operation "$repo_path")
-        stashes=$(stash_count "$repo_path")
+        stashes=$(own_stash_count "$repo_path")
 
         [ "$changed" -eq 0 ] && [ "$local_ahead" -eq 0 ] && [ -z "$op" ] && [ "$stashes" -eq 0 ] && continue
 
@@ -1312,6 +1386,7 @@ echo ""
 echo "  ${DIV}"
 parts=""
 [ $op_count -gt 0 ] && parts="${parts}${RED}${op_count} in progress${RESET} ${SURFACE}·${RESET} "
+[ $fetch_failures -gt 0 ] && parts="${parts}${RED}${fetch_failures} fetch failed${RESET} ${SURFACE}·${RESET} "
 [ $needs_pull -gt 0 ] && parts="${parts}${PEACH}${needs_pull} behind${RESET} ${SURFACE}·${RESET} "
 [ $has_unpushed -gt 0 ] && parts="${parts}${PEACH}${has_unpushed} ahead${RESET} ${SURFACE}·${RESET} "
 [ $dirty_count -gt 0 ] && parts="${parts}${YELLOW}${dirty_count} uncommitted${RESET} ${SURFACE}·${RESET} "
