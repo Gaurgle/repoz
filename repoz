@@ -22,8 +22,12 @@ CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/repoz/config"
 # progress: ssh through its keepalives, https through curl's low-speed limit.
 # An inactivity limit, not a wall clock, as in fleetz (git.rs
 # FETCH_STALL_LIMIT): a large fetch that is still moving is never cut.
+#
+# GIT_NO_LAZY_FETCH: fetches skip file contents (FETCH_FILTER), which makes the
+# clone partial. Without it, a log or stat that touches a skipped file
+# downloads it silently.
 run_git() {
-        GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true \
+        GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true GIT_NO_LAZY_FETCH=1 \
                 GIT_SSH_COMMAND='ssh -oBatchMode=yes -oConnectTimeout=5 -oServerAliveInterval=10 -oServerAliveCountMax=3' \
                 git --no-optional-locks -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 "$@"
 }
@@ -81,6 +85,11 @@ PRUNE_EXPR=(
 
 # Max simultaneous background fetches (SSH servers throttle beyond this).
 FETCH_CAP=8
+
+# Fetches skip file contents: commits and trees arrive, so counts and logs
+# work, and the clone becomes partial. A multi-GB push made every run download
+# it all and hang; a 10 MB per-file limit still let through GBs of small files.
+FETCH_FILTER="--filter=blob:none"
 
 # --- Defaults (overridden by config file) ---
 WORK_START=9
@@ -813,7 +822,7 @@ if [ -n "$TARGET_REPO" ]; then
         t_local=$(scan_home_git_dirs | match_by_name "$t_name")
 
         if [ -n "$t_local" ]; then
-                run_git -C "$t_local" fetch --quiet --prune 2>/dev/null || note_fetch_failed "$t_local"
+                run_git -C "$t_local" fetch --quiet --prune $FETCH_FILTER 2>/dev/null || note_fetch_failed "$t_local"
                 t_display=$(tilde_path "$t_local")
                 t_changed=$(run_git -C "$t_local" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
                 t_op=$(repo_operation "$t_local")
@@ -1077,8 +1086,12 @@ print_commits() {
 
         local output=""
         if [ "$with_stat" = "true" ]; then
+                # Incoming commits have no file contents, so no stat; list
+                # the range without stats rather than lose it.
                 output=$(run_git -C "$local_path" log $author_flag \
-                        --format="COMMIT|%h|%aN|%s" --shortstat "$range" 2>/dev/null) || true
+                        --format="COMMIT|%h|%aN|%s" --shortstat "$range" 2>/dev/null) ||
+                        output=$(run_git -C "$local_path" log $author_flag \
+                                --format="COMMIT|%h|%aN|%s" "$range" 2>/dev/null) || true
         else
                 output=$(run_git -C "$local_path" log $author_flag \
                         --format="COMMIT|%h|%aN|%s" "$range" 2>/dev/null) || true
@@ -1113,7 +1126,7 @@ check_repo() {
         local display; display=$(tilde_path "$local_path")
 
         if ! $skip_fetch; then
-                run_git -C "$local_path" fetch --quiet --prune 2>/dev/null || note_fetch_failed "$local_path"
+                run_git -C "$local_path" fetch --quiet --prune $FETCH_FILTER 2>/dev/null || note_fetch_failed "$local_path"
         fi
 
         local behind=0 ahead=0
@@ -1228,7 +1241,7 @@ set +e
 # (bash 3.2 has no wait -n, so batches of FETCH_CAP).
 fetch_jobs=()
 start_fetch() {
-        run_git -C "$1" fetch --quiet --prune 2>/dev/null &
+        run_git -C "$1" fetch --quiet --prune $FETCH_FILTER 2>/dev/null &
         fetch_jobs+=("$!|$1")
         [ "${#fetch_jobs[@]}" -ge "$FETCH_CAP" ] && drain_fetches
 }
